@@ -130,6 +130,8 @@ struct otto_dsa_queue {
 	u8 ets_weight;
 };
 
+struct psample_group;
+
 struct otto_dsa_port {
 	bool enable:1;
 	bool phy:1;
@@ -139,6 +141,14 @@ struct otto_dsa_port {
 	bool vlan_filtering:1;
 	unsigned long rate_police_egress;
 	unsigned long rate_police_ingress;
+	unsigned long sample_cookie;
+	struct psample_group __rcu *sample_group;
+	u32 sample_rate;
+	u32 sample_trunc;
+	u8 sample_user_cookie[TC_COOKIE_MAX_SIZE];
+	u8 sample_user_cookie_len;
+	u16 pie_rules;
+	u8 ingress_mirrors;
 	u32 ets_handle;
 	u16 ets_children;
 	bool ets_offloadable;
@@ -448,9 +458,11 @@ struct otto_dsa_cfg {
 	int (*fast_age)(struct otto_dsa_priv *priv, int port, int vid);
 	void (*vlan_set_igr_filter)(struct otto_dsa_priv *priv, int port, enum igr_filter state);
 	void (*vlan_set_egr_filter)(struct otto_dsa_priv *priv, int port, enum egr_filter state);
-	void (*enable_learning)(struct otto_dsa_priv *priv, int port, bool enable);
-	void (*set_l2_new_sa_trap)(struct otto_dsa_priv *priv, int port, bool trap);
+	void (*l2_enable_learning)(struct otto_dsa_priv *priv, int port, bool enable);
+	u64 (*l2_read_mcast_pmask)(int idx);
+	void (*l2_set_port_new_sa_trap)(struct otto_dsa_priv *priv, int port, bool trap);
 	void (*l2_set_uc_lm_act)(struct otto_dsa_priv *priv, int port, u32 action);
+	void (*l2_write_mcast_pmask)(int idx, u64 portmask);
 	void (*enable_flood)(struct otto_dsa_priv *priv, int port, bool enable);
 	void (*enable_mcast_flood)(struct otto_dsa_priv *priv, int port, bool enable);
 	void (*enable_bcast_flood)(struct otto_dsa_priv *priv, int port, bool enable);
@@ -521,8 +533,6 @@ struct otto_dsa_cfg {
 	void (*mac_set_eee)(struct otto_dsa_priv *priv, int port, bool enable);
 	u64 (*l2_hash_seed)(u64 mac, u32 vid);
 	u32 (*l2_hash_key)(struct otto_dsa_priv *priv, u64 seed);
-	u64 (*read_mcast_pmask)(int idx);
-	void (*write_mcast_pmask)(int idx, u64 portmask);
 	u32 vlan_port_aft;
 	void (*vlan_fwd_on_inner)(struct otto_dsa_priv *priv, int port, bool is_set);
 	void (*vlan_qinq_setup)(struct otto_dsa_priv *priv);
@@ -548,6 +558,7 @@ struct otto_dsa_cfg {
 	int (*tc_egress_shaper_set)(struct otto_dsa_priv *priv, int port, int queue,
 				    u64 rate_bytes_ps, u32 burst);
 	u32 tc_max_burst;
+	int sflow_ctrl;
 	void (*qos_init)(struct otto_dsa_priv *priv);
 	int (*trk_mbr_ctr)(int group);
 	void (*lag_switch_init)(struct otto_dsa_priv *priv);
@@ -587,7 +598,6 @@ struct otto_dsa_priv {
 	const struct otto_dsa_cfg *r;
 	struct otto_l3_ctrl *l3_ctrl;
 	u64 irq_mask;
-	struct dentry *dbgfs_dir;
 	struct dentry *stats_dbgfs_dir;
 
 	/** @lags_port_members: Port (bit) is part of a specific LAG */
@@ -661,6 +671,7 @@ struct fdb_update_work {
 	u64 macs[];
 };
 
+int otto_dsa_fast_age(struct otto_dsa_priv *priv, int port, int vid);
 void rtldsa_port_fast_age(struct dsa_switch *ds, int port);
 int rtl83xx_port_is_under(const struct net_device *dev, struct otto_dsa_priv *priv);
 
@@ -685,8 +696,5 @@ extern const struct otto_dsa_cfg otto_dsa_931x_cfg;
 
 /* TODO actually from arch/mips/rtl838x/prom.c */
 extern struct rtl83xx_soc_info soc_info;
-
-void rtl838x_dbgfs_init(struct otto_dsa_priv *priv);
-void rtl930x_dbgfs_init(struct otto_dsa_priv *priv);
 
 #endif /* _OTTO_DSA_H */

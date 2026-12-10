@@ -24,6 +24,8 @@
 
 #define RTL931X_VLAN_PORT_AFT			(0x9400)
 
+#define RTL931X_SFLOW_CTRL			(0x8400)
+
 /* IMR_GLB does not exit on RTL931X */
 #define RTL931X_IMR_PORT_LINK_STS_CHG		(0x126C)
 #define RTL931X_ISR_GLB_SRC			(0x12B4)
@@ -448,17 +450,17 @@ const struct otto_dsa_cfg otto_dsa_931x_cfg = {
 	.vlan_set_egr_filter = otto_vlan_931x_set_egr_filter,
 	.l2_hash_key = otto_l2_931x_hash_key,
 	.l2_hash_seed = otto_l2_931x_hash_seed,
-	.read_mcast_pmask = otto_l2_931x_read_mcast_pmask,
-	.write_mcast_pmask = otto_l2_931x_write_mcast_pmask,
 	.pie_init = otto_pie_931x_init,
 	.pie_rule_write = otto_pie_931x_rule_write,
 	.pie_rule_add = otto_pie_931x_rule_add,
 	.pie_rule_rm = otto_pie_931x_rule_rm,
 	.l2_learning_setup = otto_l2_931x_learning_setup,
 	.led_init = rtldsa_931x_led_init,
-	.enable_learning = otto_l2_931x_enable_learning,
-	.set_l2_new_sa_trap = otto_l2_931x_set_port_new_sa_trap,
+	.l2_enable_learning = otto_l2_931x_enable_learning,
+	.l2_read_mcast_pmask = otto_l2_931x_read_mcast_pmask,
+	.l2_set_port_new_sa_trap = otto_l2_931x_set_port_new_sa_trap,
 	.l2_set_uc_lm_act = otto_l2_931x_set_uc_lm_act,
+	.l2_write_mcast_pmask = otto_l2_931x_write_mcast_pmask,
 	.enable_flood = otto_l2_931x_enable_flood,
 	.enable_bcast_flood = otto_l2_931x_enable_bcast_flood,
 	.set_receive_management_action = rtldsa_931x_set_receive_management_action,
@@ -467,6 +469,7 @@ const struct otto_dsa_cfg otto_dsa_931x_cfg = {
 	.qos_red_set = otto_qos_931x_red_set,
 	.tc_egress_shaper_set = otto_tc_931x_egress_shaper_set,
 	.tc_max_burst = U16_MAX,
+	.sflow_ctrl = RTL931X_SFLOW_CTRL,
 	.qos_init = otto_qos_931x_init,
 	.trk_ctrl = RTL931X_TRK_CTRL,
 	.trk_hash_ctrl = RTL931X_TRK_HASH_CTRL,

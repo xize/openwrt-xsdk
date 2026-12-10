@@ -23,6 +23,8 @@
 
 #define RTL930X_PRI_SEL_PORT_PRI(p)		(0x9AE8 + (((p) / 10) * 4))
 
+#define RTL930X_SFLOW_CTRL			(0xBEA0)
+
 #define RTL930X_TRK_HASH_CTRL			(0x9F80)
 #define RTL930X_TRK_CTRL			(0x9F88)
 
@@ -475,8 +477,6 @@ const struct otto_dsa_cfg otto_dsa_930x_cfg = {
 	.mac_set_eee = otto_mac_930x_set_eee,
 	.l2_hash_seed = otto_l2_930x_hash_seed,
 	.l2_hash_key = otto_l2_930x_hash_key,
-	.read_mcast_pmask = otto_l2_930x_read_mcast_pmask,
-	.write_mcast_pmask = otto_l2_930x_write_mcast_pmask,
 	.pie_init = otto_pie_930x_init,
 	.pie_rule_write = otto_pie_930x_rule_write,
 	.pie_rule_add = otto_pie_930x_rule_add,
@@ -485,9 +485,11 @@ const struct otto_dsa_cfg otto_dsa_930x_cfg = {
 	.packet_cntr_read = otto_stats_930x_packet_cntr_read,
 	.packet_cntr_clear = otto_stats_930x_packet_cntr_clear,
 	.led_init = rtl930x_led_init,
-	.enable_learning = otto_l2_930x_enable_learning,
-	.set_l2_new_sa_trap = otto_l2_930x_set_port_new_sa_trap,
+	.l2_enable_learning = otto_l2_930x_enable_learning,
+	.l2_read_mcast_pmask = otto_l2_930x_read_mcast_pmask,
+	.l2_set_port_new_sa_trap = otto_l2_930x_set_port_new_sa_trap,
 	.l2_set_uc_lm_act = otto_l2_930x_set_uc_lm_act,
+	.l2_write_mcast_pmask = otto_l2_930x_write_mcast_pmask,
 	.enable_flood = otto_l2_930x_enable_flood,
 	.enable_bcast_flood = otto_l2_930x_enable_bcast_flood,
 	.set_receive_management_action = rtldsa_930x_set_receive_management_action,
@@ -496,6 +498,7 @@ const struct otto_dsa_cfg otto_dsa_930x_cfg = {
 	.qos_queue_drops_update = otto_qos_930x_queue_drops_update,
 	.tc_egress_shaper_set = otto_tc_930x_egress_shaper_set,
 	.tc_max_burst = U16_MAX - RTL930X_MAX_FRAME,
+	.sflow_ctrl = RTL930X_SFLOW_CTRL,
 	.qos_init = otto_qos_930x_init,
 	.pri_sel_port_pri = RTL930X_PRI_SEL_PORT_PRI(0),
 	.pri_sel_remap_dscp = RTL930X_REMAP_DSCP(0),
