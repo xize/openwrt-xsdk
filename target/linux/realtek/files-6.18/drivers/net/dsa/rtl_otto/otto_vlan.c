@@ -6,6 +6,7 @@
 #include <net/dsa.h>
 
 #include "otto_dsa.h"
+#include "otto_fdb.h"
 #include "otto_vlan.h"
 #include "otto_stp.h"
 
@@ -141,17 +142,9 @@ void otto_vlan_port_untagged_set(struct otto_dsa_priv *priv, int port)
 	regmap_write(priv->map, priv->r->vlan_port_aft + (port << 2), aft);
 }
 
-static void otto_vlan_port_pvid_set(struct otto_dsa_priv *priv,
-				    int port, int pvid)
+static void otto_vlan_port_pvid_set(struct otto_dsa_priv *priv, int port, u16 pvid)
 {
-	/* Set both inner and outer PVID of the port */
-	priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_INNER, pvid);
-	priv->r->vlan_port_pvid_set(priv, port, PBVLAN_TYPE_OUTER, pvid);
-	priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_INNER,
-					PBVLAN_MODE_UNTAG_AND_PRITAG);
-	priv->r->vlan_port_pvidmode_set(priv, port, PBVLAN_TYPE_OUTER,
-					PBVLAN_MODE_UNTAG_AND_PRITAG);
-
+	priv->r->vlan_port_pvid_set(priv, port, pvid);
 	priv->ports[port].pvid = pvid;
 	otto_vlan_port_untagged_set(priv, port);
 }
@@ -194,13 +187,6 @@ void otto_vlan_setup(struct otto_dsa_priv *priv)
 }
 
 /* RTL838x VLAN operations */
-void otto_vlan_838x_set_igr_filter(struct otto_dsa_priv *priv, int port, enum igr_filter state)
-{
-	regmap_write_bits(priv->map, RTL838X_VLAN_PORT_IGR_FLTR + (((port >> 4) << 2)),
-			  GENMASK(1, 0) << ((port & 0xf) << 1),
-			  (u32)(state & 0x3) << ((port & 0xf) << 1));
-}
-
 void otto_vlan_838x_set_egr_filter(struct otto_dsa_priv *priv, int port, enum egr_filter state)
 {
 	regmap_write_bits(priv->map, RTL838X_VLAN_PORT_EGR_FLTR + (((port / 29) << 2)),
@@ -305,25 +291,19 @@ void otto_vlan_838x_port_keep_tag_set(struct otto_dsa_priv *priv, int port, bool
 					     RTL838X_VLAN_PORT_TAG_STS_UNTAG));
 }
 
-void otto_vlan_838x_port_pvid_mode_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				       enum pbvlan_mode mode)
+/* RTL838x, RTL839x and RTL930x place each PVID above its two mode bits.
+ * Clear both modes to apply the PVID to untagged and priority-tagged frames.
+ */
+static void otto_vlan_pb_vlan_set(struct otto_dsa_priv *priv, u32 reg, u16 pvid)
 {
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL838X_VLAN_PORT_PB_VLAN + (port << 2), 0x3, mode);
-	else
-		regmap_write_bits(priv->map, RTL838X_VLAN_PORT_PB_VLAN + (port << 2), 0x3 << 14,
-				  mode << 14);
+	u32 val = FIELD_PREP(GENMASK(13, 2), pvid) | FIELD_PREP(GENMASK(27, 16), pvid);
+
+	regmap_write_bits(priv->map, reg, GENMASK(27, 0), val);
 }
 
-void otto_vlan_838x_port_pvid_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				  int pvid)
+void otto_vlan_838x_port_pvid_set(struct otto_dsa_priv *priv, int port, u16 pvid)
 {
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL838X_VLAN_PORT_PB_VLAN + (port << 2), 0xfff << 2,
-				  pvid << 2);
-	else
-		regmap_write_bits(priv->map, RTL838X_VLAN_PORT_PB_VLAN + (port << 2), 0xfff << 16,
-				  pvid << 16);
+	otto_vlan_pb_vlan_set(priv, RTL838X_VLAN_PORT_PB_VLAN + (port << 2), pvid);
 }
 
 void otto_vlan_838x_port_qinq_set(struct otto_dsa_priv *priv, int port, bool enable)
@@ -362,13 +342,6 @@ otto_vlan_838x_profile_dump(struct otto_dsa_priv *priv, int idx)
 }
 
 /* RTL839x VLAN operations */
-void otto_vlan_839x_set_igr_filter(struct otto_dsa_priv *priv, int port, enum igr_filter state)
-{
-	regmap_write_bits(priv->map, RTL839X_VLAN_PORT_IGR_FLTR + (((port >> 4) << 2)),
-			  GENMASK(1, 0) << ((port & 0xf) << 1),
-			  (u32)(state & 0x3) << ((port & 0xf) << 1));
-}
-
 void otto_vlan_839x_set_egr_filter(struct otto_dsa_priv *priv, int port, enum egr_filter state)
 {
 	regmap_write_bits(priv->map, RTL839X_VLAN_PORT_EGR_FLTR + (((port >> 5) << 2)),
@@ -510,25 +483,9 @@ void otto_vlan_839x_port_keep_tag_set(struct otto_dsa_priv *priv, int port, bool
 					     RTL839X_VLAN_PORT_TAG_STS_UNTAG));
 }
 
-void otto_vlan_839x_port_pvid_mode_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				       enum pbvlan_mode mode)
+void otto_vlan_839x_port_pvid_set(struct otto_dsa_priv *priv, int port, u16 pvid)
 {
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL839X_VLAN_PORT_PB_VLAN + (port << 2), 0x3, mode);
-	else
-		regmap_write_bits(priv->map, RTL839X_VLAN_PORT_PB_VLAN + (port << 2), 0x3 << 14,
-				  mode << 14);
-}
-
-void otto_vlan_839x_port_pvid_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				  int pvid)
-{
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL839X_VLAN_PORT_PB_VLAN + (port << 2), 0xfff << 2,
-				  pvid << 2);
-	else
-		regmap_write_bits(priv->map, RTL839X_VLAN_PORT_PB_VLAN + (port << 2), 0xfff << 16,
-				  pvid << 16);
+	otto_vlan_pb_vlan_set(priv, RTL839X_VLAN_PORT_PB_VLAN + (port << 2), pvid);
 }
 
 void otto_vlan_839x_port_qinq_set(struct otto_dsa_priv *priv, int port, bool enable)
@@ -551,13 +508,6 @@ void otto_vlan_839x_port_qinq_set(struct otto_dsa_priv *priv, int port, bool ena
 }
 
 /* RTL930x VLAN operations */
-void otto_vlan_930x_set_igr_filter(struct otto_dsa_priv *priv, int port, enum igr_filter state)
-{
-	regmap_write_bits(priv->map, RTL930X_VLAN_PORT_IGR_FLTR + (((port >> 4) << 2)),
-			  GENMASK(1, 0) << ((port & 0xf) << 1),
-			  (u32)(state & 0x3) << ((port & 0xf) << 1));
-}
-
 void otto_vlan_930x_set_egr_filter(struct otto_dsa_priv *priv, int port, enum egr_filter state)
 {
 	regmap_write_bits(priv->map, RTL930X_VLAN_PORT_EGR_FLTR + (((port / 29) << 2)),
@@ -680,24 +630,31 @@ void otto_vlan_930x_port_forward_on_inner(struct otto_dsa_priv *priv, int port, 
 
 void otto_vlan_930x_profile_setup(struct otto_dsa_priv *priv, int profile)
 {
-	u32 p[5];
+	const u32 masks[] = {
+		RTL930X_VLAN_L2_UNKN_MC_FLD(RTL930X_MC_PMASK_ALL_PORTS),
+		RTL930X_VLAN_IP4_UNKN_MC_FLD(RTL930X_MC_PMASK_ALL_PORTS),
+		RTL930X_VLAN_IP6_UNKN_MC_FLD(RTL930X_MC_PMASK_ALL_PORTS),
+	};
+	u32 base = RTL930X_VLAN_PROFILE_SET(profile);
+	int err;
 
 	pr_debug("In %s\n", __func__);
-	regmap_read(priv->map, RTL930X_VLAN_PROFILE_SET(profile), &p[0]);
-	regmap_read(priv->map, RTL930X_VLAN_PROFILE_SET(profile) + 4, &p[1]);
 
-	/* Enable routing of Ipv4/6 Unicast and IPv4/6 Multicast traffic */
-	p[0] |= BIT(17) | BIT(16) | BIT(13) | BIT(12);
+	/* Enable IPv4 and IPv6 unicast and multicast routing. */
+	err = regmap_set_bits(priv->map, base, BIT(17) | BIT(16) | BIT(13) | BIT(12));
+	if (err)
+		goto out_err;
 
-	p[2] = RTL930X_VLAN_L2_UNKN_MC_FLD(RTL930X_MC_PMASK_ALL_PORTS);
-	p[3] = RTL930X_VLAN_IP4_UNKN_MC_FLD(RTL930X_MC_PMASK_ALL_PORTS);
-	p[4] = RTL930X_VLAN_IP6_UNKN_MC_FLD(RTL930X_MC_PMASK_ALL_PORTS);
+	/* The three multicast flood masks occupy profile words 2 to 4. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(masks); i++) {
+		err = regmap_write(priv->map, base + 8 + i * 4, masks[i]);
+		if (err)
+			goto out_err;
+	}
+	return;
 
-	regmap_write(priv->map, RTL930X_VLAN_PROFILE_SET(profile), p[0]);
-	regmap_write(priv->map, RTL930X_VLAN_PROFILE_SET(profile) + 4, p[1]);
-	regmap_write(priv->map, RTL930X_VLAN_PROFILE_SET(profile) + 8, p[2]);
-	regmap_write(priv->map, RTL930X_VLAN_PROFILE_SET(profile) + 12, p[3]);
-	regmap_write(priv->map, RTL930X_VLAN_PROFILE_SET(profile) + 16, p[4]);
+out_err:
+	dev_err(priv->dev, "Failed to configure VLAN profile %d: %d\n", profile, err);
 }
 
 void otto_vlan_930x_qinq_setup(struct otto_dsa_priv *priv)
@@ -758,35 +715,12 @@ void otto_vlan_930x_port_keep_tag_set(struct otto_dsa_priv *priv, int port, bool
 					     RTL930X_VLAN_PORT_TAG_STS_UNTAG));
 }
 
-void otto_vlan_930x_port_pvid_mode_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				       enum pbvlan_mode mode)
+void otto_vlan_930x_port_pvid_set(struct otto_dsa_priv *priv, int port, u16 pvid)
 {
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL930X_VLAN_PORT_PB_VLAN + (port << 2), 0x3, mode);
-	else
-		regmap_write_bits(priv->map, RTL930X_VLAN_PORT_PB_VLAN + (port << 2), 0x3 << 14,
-				  mode << 14);
-}
-
-void otto_vlan_930x_port_pvid_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				  int pvid)
-{
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL930X_VLAN_PORT_PB_VLAN + (port << 2), 0xfff << 2,
-				  pvid << 2);
-	else
-		regmap_write_bits(priv->map, RTL930X_VLAN_PORT_PB_VLAN + (port << 2), 0xfff << 16,
-				  pvid << 16);
+	otto_vlan_pb_vlan_set(priv, RTL930X_VLAN_PORT_PB_VLAN + (port << 2), pvid);
 }
 
 /* RTL931x VLAN operations */
-void otto_vlan_931x_set_igr_filter(struct otto_dsa_priv *priv, int port, enum igr_filter state)
-{
-	regmap_write_bits(priv->map, RTL931X_VLAN_PORT_IGR_FLTR + (((port >> 4) << 2)),
-			  GENMASK(1, 0) << ((port & 0xf) << 1),
-			  (u32)(state & 0x3) << ((port & 0xf) << 1));
-}
-
 void otto_vlan_931x_set_egr_filter(struct otto_dsa_priv *priv, int port, enum egr_filter state)
 {
 	regmap_write_bits(priv->map, RTL931X_VLAN_PORT_EGR_FLTR + (((port >> 5) << 2)),
@@ -915,10 +849,6 @@ void otto_vlan_931x_profile_setup(struct otto_dsa_priv *priv, int profile)
 
 	regmap_read(priv->map, RTL931X_VLAN_PROFILE_SET(profile), &p[0]);
 
-	/* Enable routing of Ipv4/6 Unicast and IPv4/6 Multicast traffic */
-	/* p[0] |= BIT(17) | BIT(16) | BIT(13) | BIT(12); */
-	p[0] |= 0x3 << 11; /* COPY2CPU */
-
 	p[1] = RTL931X_VLAN_L2_UNKN_MC_FLD_H(RTL931X_MC_PMASK_ALL_PORTS);
 	p[2] = RTL931X_VLAN_L2_UNKN_MC_FLD_L(RTL931X_MC_PMASK_ALL_PORTS);
 	p[3] = RTL931X_VLAN_IP4_UNKN_MC_FLD_H(RTL931X_MC_PMASK_ALL_PORTS);
@@ -943,25 +873,23 @@ void otto_vlan_931x_port_keep_tag_set(struct otto_dsa_priv *priv, int port, bool
 					     RTL931X_VLAN_PORT_TAG_STS_UNTAG));
 }
 
-void otto_vlan_931x_port_pvid_mode_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				       enum pbvlan_mode mode)
+void otto_vlan_931x_port_pvid_set(struct otto_dsa_priv *priv, int port, u16 pvid)
 {
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL931X_VLAN_PORT_IGR_CTRL + (port << 2), 0x3 << 12,
-				  mode << 12);
-	else
-		regmap_write_bits(priv->map, RTL931X_VLAN_PORT_IGR_CTRL + (port << 2), 0x3 << 26,
-				  mode << 26);
+	/* RTL931x places the two mode bits above each PVID. */
+	u32 val = FIELD_PREP(GENMASK(11, 0), pvid) | FIELD_PREP(GENMASK(25, 14), pvid);
+
+	regmap_write_bits(priv->map, RTL931X_VLAN_PORT_IGR_CTRL + (port << 2),
+			  GENMASK(27, 0), val);
 }
 
-void otto_vlan_931x_port_pvid_set(struct otto_dsa_priv *priv, int port, enum pbvlan_type type,
-				  int pvid)
+static void otto_vlan_set_igr_filter(struct otto_dsa_priv *priv, int port,
+				     enum igr_filter state)
 {
-	if (type == PBVLAN_TYPE_INNER)
-		regmap_write_bits(priv->map, RTL931X_VLAN_PORT_IGR_CTRL + (port << 2), 0xfff, pvid);
-	else
-		regmap_write_bits(priv->map, RTL931X_VLAN_PORT_IGR_CTRL + (port << 2), 0xfff << 14,
-				  pvid << 14);
+	u32 reg = priv->r->vlan_port_igr_fltr + (port / 16) * 4;
+	u32 shift = (port % 16) * 2;
+
+	regmap_write_bits(priv->map, reg, GENMASK(1, 0) << shift,
+			  (u32)(state & 0x3) << shift);
 }
 
 int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
@@ -983,17 +911,20 @@ int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
 		 * The Egress filter used 1 bit per state (0: DISABLED, 1: ENABLED)
 		 */
 		if (port != priv->r->cpu_port) {
-			priv->r->vlan_set_igr_filter(priv, port, IGR_DROP);
+			otto_vlan_set_igr_filter(priv, port, IGR_DROP);
 			priv->r->vlan_set_egr_filter(priv, port, EGR_ENABLE);
 		} else {
-			priv->r->vlan_set_igr_filter(priv, port, IGR_TRAP);
+			otto_vlan_set_igr_filter(priv, port, IGR_TRAP);
 			priv->r->vlan_set_egr_filter(priv, port, EGR_DISABLE);
 		}
 
 	} else {
+		if (priv->ports[port].bridged)
+			otto_fdb_vlan_macs_drop(priv, 0);
+
 		/* Disable ingress and egress filtering */
 		if (port != priv->r->cpu_port)
-			priv->r->vlan_set_igr_filter(priv, port, IGR_FORWARD);
+			otto_vlan_set_igr_filter(priv, port, IGR_FORWARD);
 
 		priv->r->vlan_set_egr_filter(priv, port, EGR_DISABLE);
 	}
@@ -1003,8 +934,49 @@ int otto_vlan_port_filtering(struct dsa_switch *ds, int port,
 
 	/* Do we need to do something to the CPU-Port, too? */
 	mutex_unlock(&priv->reg_mutex);
+	otto_fdb_vlan_macs_changed(priv);
 
 	return 0;
+}
+
+/* Unicast lookups use MAC and VID across the whole switch. */
+bool otto_vlan_has_other_bridge(struct dsa_switch *ds, u64 members,
+				const struct net_device *bridge)
+{
+	struct net_device *other;
+	struct dsa_port *dp;
+
+	dsa_switch_for_each_user_port(dp, ds) {
+		other = dsa_port_bridge_dev_get(dp);
+		if (!other || other == bridge)
+			continue;
+
+		/* VLAN-unaware bridges use the ingress VID for FDB lookups
+		 * even when the port is not a member of that VLAN.
+		 */
+		if (!br_vlan_enabled(other))
+			return true;
+
+		if (members & BIT_ULL(dp->index))
+			return true;
+	}
+
+	return false;
+}
+
+int otto_vlan_bridge_proto(struct otto_dsa_priv *priv, const struct net_device *bridge,
+			   struct netlink_ext_ack *extack)
+{
+	u16 proto = ETH_P_8021Q;
+
+	if (bridge)
+		br_vlan_get_proto(bridge, &proto);
+
+	if (proto == ETH_P_8021Q || (proto == ETH_P_8021AD && priv->r->vlan_port_qinq_set))
+		return proto;
+
+	NL_SET_ERR_MSG_MOD(extack, "802.1ad bridges are not supported");
+	return -EINVAL;
 }
 
 int otto_vlan_port_add(struct dsa_switch *ds, int port,
@@ -1014,7 +986,7 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
 	struct otto_vlan_info info;
 	struct otto_dsa_priv *priv = ds->priv;
 	struct net_device *bridge_dev;
-	u16 proto;
+	int proto;
 
 	pr_debug("%s port %d, vid %d, flags %x\n",
 		 __func__, port, vlan->vid, vlan->flags);
@@ -1029,21 +1001,18 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
 	}
 
 	/* A host VLAN arrives on the CPU port, which has no bridge, and names the bridge itself. */
-	proto = ETH_P_8021Q;
 	bridge_dev = vlan->obj.orig_dev;
 	if (!bridge_dev || !netif_is_bridge_master(bridge_dev))
 		bridge_dev = dsa_port_bridge_dev_get(dsa_to_port(ds, port));
-	if (bridge_dev)
-		br_vlan_get_proto(bridge_dev, &proto);
-	if (proto != ETH_P_8021Q && (proto != ETH_P_8021AD || !priv->r->vlan_port_qinq_set)) {
-		NL_SET_ERR_MSG_MOD(extack, "802.1ad bridges are not supported");
-		return -EINVAL;
-	}
+
+	proto = otto_vlan_bridge_proto(priv, bridge_dev, extack);
+	if (proto < 0)
+		return proto;
 
 	mutex_lock(&priv->reg_mutex);
+	priv->r->vlan_tables_read(vlan->vid, &info);
 
 	if (dsa_is_user_port(ds, port)) {
-		priv->r->vlan_tables_read(vlan->vid, &info);
 		if (!(info.member_ports & ~BIT_ULL(priv->r->cpu_port)))
 			priv->vlan_proto[vlan->vid] = 0;
 
@@ -1052,6 +1021,8 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
 			NL_SET_ERR_MSG_MOD(extack, "VLAN is in use by a bridge with another VLAN protocol");
 			return -EBUSY;
 		}
+		if (bridge_dev && otto_vlan_has_other_bridge(ds, info.member_ports, bridge_dev))
+			otto_fdb_vlan_macs_drop(priv, vlan->vid);
 		priv->vlan_proto[vlan->vid] = proto;
 	}
 
@@ -1069,9 +1040,6 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
 		else if (priv->ports[port].pvid == vlan->vid)
 			otto_vlan_port_pvid_set(priv, port, 0);
 	}
-
-	/* Get port memberships of this vlan */
-	priv->r->vlan_tables_read(vlan->vid, &info);
 
 	/* new VLAN? */
 	if (!info.member_ports) {
@@ -1097,6 +1065,7 @@ int otto_vlan_port_add(struct dsa_switch *ds, int port,
 	pr_debug("Member ports, VLAN %d: %llx\n", vlan->vid, info.member_ports);
 
 	mutex_unlock(&priv->reg_mutex);
+	otto_fdb_vlan_macs_changed(priv);
 
 	return 0;
 }
@@ -1134,8 +1103,11 @@ int otto_vlan_port_del(struct dsa_switch *ds, int port,
 	info.untagged_ports &= (~BIT_ULL(port));
 	info.member_ports &= (~BIT_ULL(port));
 
-	if (!(info.member_ports & ~BIT_ULL(priv->r->cpu_port)))
+	if (!(info.member_ports & ~BIT_ULL(priv->r->cpu_port))) {
 		priv->vlan_proto[vlan->vid] = 0;
+		/* Another bridge may reuse this VID before the next scan. */
+		otto_fdb_vlan_macs_drop(priv, vlan->vid);
+	}
 
 	/* VLANs without members are set back (implicitly) to CIST by DSA */
 	if (!info.member_ports) {
@@ -1153,6 +1125,7 @@ int otto_vlan_port_del(struct dsa_switch *ds, int port,
 	pr_debug("Member ports, VLAN %d: %llx\n", vlan->vid, info.member_ports);
 
 	mutex_unlock(&priv->reg_mutex);
+	otto_fdb_vlan_macs_changed(priv);
 
 	return 0;
 }
