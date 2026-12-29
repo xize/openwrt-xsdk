@@ -14,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/xarray.h>
+#include <net/switchdev.h>
 
 #include "otto_fdb.h"
 #include "otto_l2.h"
@@ -252,6 +253,40 @@ static bool otto_fdb_port_alone(struct otto_dsa_priv *priv, int port)
 	       !(priv->lagmembers & BIT_ULL(port));
 }
 
+/* Find the L2 entry for the gateway @nh names behind @port, or a free one if nothing
+ * is learnt there. Returns its index, or -ENOENT if a next hop cannot name it.
+ */
+static int otto_fdb_nexthop_find(struct otto_dsa_priv *priv, const struct otto_fdb_nexthop *nh,
+				 int port, struct otto_l2_entry *e)
+{
+	u64 seed = priv->l2->hash_seed(nh->mac, nh->rvid);
+	int idx;
+
+	idx = otto_fdb_port_alone(priv, port) ? otto_l2_find_slot(priv, seed, e) :
+						otto_l2_find(priv, seed, e);
+
+	return idx >= 0 && otto_l2_nexthop_reaches(priv, idx) ? idx : -ENOENT;
+}
+
+/* Whether somebody else needs the entry @e of a gateway behind @port. It is one per
+ * address and VID, not per port. A standalone route must not take over an entry held
+ * by the bridge, a VLAN upper, or @routes others, or learnt on another port. A bridge
+ * or LAG route must not reuse an entry pointing at a standalone port.
+ */
+static bool otto_fdb_nexthop_taken(struct otto_dsa_priv *priv, const struct otto_l2_entry *e,
+				   const struct otto_l2_hold *h, int port, unsigned int routes)
+{
+	if (!e->valid)
+		return false;
+
+	if (!otto_fdb_port_alone(priv, port))
+		return !e->is_trunk && otto_fdb_port_alone(priv, e->port);
+
+	return (e->is_trunk || e->port != port) &&
+	       (routes || (h && (h->fdb || h->vlan_mac_vid)) ||
+		(!e->is_static && (e->is_trunk || e->port != priv->r->port_ignore)));
+}
+
 /* Add an L2 nexthop entry for the L3 routing system / PIE forwarding in the SoC
  * Use VID and MAC in otto_l2_entry to find the entry the switch holds for the
  * gateway and mark it as a nexthop by setting its nexthop bit
@@ -279,7 +314,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh
 	/* A host cannot move off a port in no bridge and no LAG */
 	alone = otto_fdb_port_alone(priv, port);
 
-	idx = alone ? otto_l2_find_slot(priv, seed, &e) : otto_l2_find(priv, seed, &e);
+	idx = otto_fdb_nexthop_find(priv, nh, port, &e);
 
 	/* With a next hop that has no port, an RTL930x delivers every forwarded
 	 * frame twice, once from the switch and once from the Linux stack, and
@@ -291,9 +326,9 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh
 	 * address in a CAM entry the next hops cannot name, and with no row
 	 * free.
 	 */
-	if (idx < 0 || !otto_l2_nexthop_reaches(priv, idx)) {
+	if (idx < 0) {
 		otto_fdb_nexthop_release(priv, nh);
-		return -ENOENT;
+		return idx;
 	}
 
 	h = otto_fdb_nexthop_hold(priv, nh);
@@ -310,16 +345,7 @@ int otto_fdb_nexthop_add(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh
 		nh->l2_hold = h->gen;
 	}
 
-	/* The entry is one per address and VID, not per port. A standalone
-	 * route must not take over an entry held by the bridge, a VLAN upper,
-	 * or another route, or learnt on another port. A bridge or LAG route
-	 * must not reuse an entry pointing at a standalone port.
-	 */
-	if (e.valid &&
-	    ((alone && (e.is_trunk || e.port != port) &&
-	      (h->fdb || h->vlan_mac_vid || h->routes > 1 ||
-	       (!e.is_static && (e.is_trunk || e.port != priv->r->port_ignore)))) ||
-	     (!alone && !e.is_trunk && otto_fdb_port_alone(priv, e.port)))) {
+	if (otto_fdb_nexthop_taken(priv, &e, h, port, h->routes - 1)) {
 		otto_fdb_nexthop_release(priv, nh);
 		return -EBUSY;
 	}
@@ -372,19 +398,30 @@ bool otto_fdb_nexthop_current(struct otto_dsa_priv *priv, struct otto_fdb_nextho
 	       e.next_hop && e.port == nh->port;
 }
 
-/* Whether the switch has learnt the gateway @nh names in its VID, in an entry a
- * next hop can name, so that a route waiting for it can take it now
+/* Whether a route that waits for the L2 entry of the gateway @nh names can take it
+ * now: the switch has learnt the address in its VID, in an entry a next hop can name.
+ * Behind a standalone port nothing is learnt, there the route writes the entry
+ * itself, and a free one will do.
  */
-bool otto_fdb_nexthop_learnt(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh)
+bool otto_fdb_nexthop_ready(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh, int port)
 {
 	struct otto_l2_entry e = {};
-	int idx;
+	struct otto_l2_hold *h;
+	unsigned int routes;
 
 	guard(mutex)(&priv->reg_mutex);
 
-	idx = otto_l2_find(priv, priv->l2->hash_seed(nh->mac, nh->rvid), &e);
+	if (otto_fdb_nexthop_find(priv, nh, port, &e) < 0)
+		return false;
 
-	return idx >= 0 && otto_l2_nexthop_reaches(priv, idx);
+	h = otto_fdb_hold_lookup(priv, priv->l2->hash_seed(nh->mac, nh->rvid));
+
+	routes = h ? h->routes : 0;
+	/* A route that was refused may still hold it */
+	if (h && otto_fdb_nexthop_hold(priv, nh) == h)
+		routes--;
+
+	return !otto_fdb_nexthop_taken(priv, &e, h, port, routes);
 }
 
 void otto_fdb_nexthop_del(struct otto_dsa_priv *priv, struct otto_fdb_nexthop *nh)
@@ -756,6 +793,49 @@ static bool otto_fdb_bridge_has_vid(struct dsa_switch *ds, struct net_device *br
 	return false;
 }
 
+/* Linux floods unknown unicast to the bridge ports that the switch cannot reach,
+ * such as a WLAN, a tunnel or a LAG that is not offloaded, so it needs a copy.
+ * The switch has one setting per port for that, not per VLAN: a port that shares
+ * a VLAN with one of them also copies what comes in for its other VLANs.
+ */
+static void otto_fdb_uc_copy_sync(struct otto_dsa_priv *priv, struct net_device *br)
+{
+	DECLARE_BITMAP(foreign, VLAN_N_VID) = {};
+	struct bridge_vlan_info info;
+	struct net_device *lower;
+	struct list_head *iter;
+	struct dsa_port *dp;
+	u16 vid;
+
+	netdev_for_each_lower_dev(br, lower, iter) {
+		if (dsa_tree_offloads_bridge_port(priv->ds->dst, lower))
+			continue;
+
+		if (!br_vlan_enabled(br)) {
+			bitmap_fill(foreign, VLAN_N_VID);
+			break;
+		}
+
+		for (vid = 0; vid < VLAN_N_VID; vid++)
+			if (!br_vlan_get_info(lower, vid, &info))
+				__set_bit(vid, foreign);
+	}
+
+	dsa_switch_for_each_user_port(dp, priv->ds) {
+		if (dsa_port_bridge_dev_get(dp) != br)
+			continue;
+
+		for_each_set_bit(vid, foreign, VLAN_N_VID)
+			if (!br_vlan_enabled(br) ||
+			    !br_vlan_get_info(dsa_port_to_bridge_port(dp), vid, &info))
+				break;
+
+		scoped_guard(spinlock_bh, &priv->uc_lm_lock)
+			priv->ports[dp->index].uc_copy = vid < VLAN_N_VID;
+		otto_l2_port_sync_uc_lm(priv, dp->index);
+	}
+}
+
 static void otto_fdb_vlan_macs_work(struct work_struct *work)
 {
 	struct otto_dsa_priv *priv = container_of(to_delayed_work(work),
@@ -772,9 +852,12 @@ static void otto_fdb_vlan_macs_work(struct work_struct *work)
 	mutex_lock(&priv->reg_mutex);
 	dsa_switch_for_each_user_port(dp, priv->ds) {
 		br = dsa_port_bridge_dev_get(dp);
-		if (!br || !br_vlan_enabled(br) ||
-		    !otto_fdb_first_bridge_port(priv->ds, dp, br) ||
-		    br_vlan_get_proto(br, &proto))
+		if (!br || !otto_fdb_first_bridge_port(priv->ds, dp, br))
+			continue;
+
+		otto_fdb_uc_copy_sync(priv, br);
+
+		if (!br_vlan_enabled(br) || br_vlan_get_proto(br, &proto))
 			continue;
 
 		netdev_for_each_upper_dev_rcu(br, upper, iter) {
@@ -833,6 +916,21 @@ static int otto_fdb_vlan_mac_event(struct notifier_block *nb, unsigned long even
 	return NOTIFY_DONE;
 }
 
+/* DSA counts the VLANs of ports that are not its own at the CPU port, so the
+ * driver only hears of the first and the last one
+ */
+static int otto_fdb_vlan_obj_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct otto_dsa_priv *priv = container_of(nb, struct otto_dsa_priv, vlan_obj_nb);
+	struct switchdev_notifier_port_obj_info *info = ptr;
+
+	if ((event == SWITCHDEV_PORT_OBJ_ADD || event == SWITCHDEV_PORT_OBJ_DEL) &&
+	    info->obj->id == SWITCHDEV_OBJ_ID_PORT_VLAN)
+		otto_fdb_vlan_macs_changed(priv);
+
+	return NOTIFY_DONE;
+}
+
 int otto_fdb_vlan_macs_start(struct otto_dsa_priv *priv)
 {
 	int err;
@@ -842,6 +940,13 @@ int otto_fdb_vlan_macs_start(struct otto_dsa_priv *priv)
 	if (err)
 		return err;
 
+	priv->vlan_obj_nb.notifier_call = otto_fdb_vlan_obj_event;
+	err = register_switchdev_blocking_notifier(&priv->vlan_obj_nb);
+	if (err) {
+		unregister_netdevice_notifier(&priv->vlan_mac_nb);
+		return err;
+	}
+
 	enable_delayed_work(&priv->vlan_mac_work);
 	otto_fdb_vlan_macs_changed(priv);
 	return 0;
@@ -849,6 +954,7 @@ int otto_fdb_vlan_macs_start(struct otto_dsa_priv *priv)
 
 void otto_fdb_vlan_macs_stop(struct otto_dsa_priv *priv)
 {
+	unregister_switchdev_blocking_notifier(&priv->vlan_obj_nb);
 	unregister_netdevice_notifier(&priv->vlan_mac_nb);
 	disable_delayed_work_sync(&priv->vlan_mac_work);
 	guard(mutex)(&priv->reg_mutex);
