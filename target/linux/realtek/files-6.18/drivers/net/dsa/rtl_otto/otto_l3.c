@@ -751,16 +751,12 @@ void otto_l3_route_update_hw(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r,
 	/* An RTL839x route routes with the switch MAC entry of its device's
 	 * MAC. One without, or whose device took another MAC, takes one here,
 	 * and gives the old one up only with the ROUTING row that names it.
-	 * With none free it keeps to the CPU, its next hop untouched.
 	 */
 	if (ctrl->cfg->smac_per_route &&
 	    (r->switch_mac_id < 0 || ctrl->switch_macs[r->switch_mac_id] != r->switch_mac)) {
 		sa = otto_l3pie_switch_mac_get(ctrl, r->switch_mac);
-		if (sa < 0) {
-			if (!otto_l3_route_trap_sw(ctrl, r))
-				otto_l3_fib4_trap_report(ctrl, r);
-			return;
-		}
+		if (sa < 0)
+			goto wait;
 		old_sa = r->switch_mac_id;
 		r->switch_mac_id = sa;
 		new_sa = true;
@@ -782,13 +778,7 @@ void otto_l3_route_update_hw(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r,
 					 otto_l3_route_dst(r, dst, sizeof(dst)));
 		}
 		r->l2_taken = true;
-		/* Nobody tells when the routes in its way are gone: wait, and try again */
-		r->nh.fdb.mac = mac;
-		r->l2_wait = true;
-		queue_delayed_work(priv->wq, &ctrl->l2_wait_work, OTTO_L3_L2_WAIT);
-		if (!otto_l3_route_trap_sw(ctrl, r))
-			otto_l3_fib4_trap_report(ctrl, r);
-		goto undo_sa;
+		goto wait;
 	}
 
 	if (ctrl->cfg->set_dmac) {
@@ -873,6 +863,17 @@ void otto_l3_route_update_hw(struct otto_l3_ctrl *ctrl, struct otto_l3_route *r,
 	r->hw_forward = otto_l3_route_offloaded(ctrl) && !trap && !shadowed;
 	return;
 
+wait:
+	/* Nobody tells when the routes in its way are gone: keep to the CPU, and try again.
+	 * RTL838x has only the switch's own MAC, no route can give up another.
+	 */
+	if (ctrl->cfg->n_switch_macs > 1) {
+		r->nh.fdb.mac = mac;
+		r->l2_wait = true;
+		queue_delayed_work(priv->wq, &ctrl->l2_wait_work, OTTO_L3_L2_WAIT);
+	}
+	if (!otto_l3_route_trap_sw(ctrl, r))
+		otto_l3_fib4_trap_report(ctrl, r);
 undo_sa:
 	if (new_sa) {
 		otto_l3pie_switch_mac_put(ctrl, r->switch_mac_id);
@@ -1593,7 +1594,7 @@ struct otto_l3_route *otto_l3_route_alloc(struct otto_l3_ctrl *ctrl,
 	r->id = host ? idx + MAX_ROUTES : idx;
 	r->row = -1;	/* no row until placed; a host route never has one */
 	r->gw_ip = *gw;
-	r->pr.packet_cntr = -1;
+	r->packet_cntr = -1;
 	r->nh.if_id = -1;
 	r->nh.dmac_id = -1;
 	r->switch_mac_id = -1;
@@ -3378,7 +3379,7 @@ struct dentry *otto_l3_dbgfs_root(struct otto_l3_ctrl *ctrl)
 }
 
 const struct otto_l3_config otto_l3_838x_cfg = {
-	.fib_lookup = otto_pie_838x_l3_lookup,
+	.fib_lookup = otto_pie_83xx_l3_lookup,
 	.fib_replay = true,
 	.fib_guard = otto_l3pie_fib_guard,
 	.smac_per_route = true,
@@ -3398,7 +3399,7 @@ const struct otto_l3_config otto_l3_838x_cfg = {
 };
 
 const struct otto_l3_config otto_l3_839x_cfg = {
-	.fib_lookup = otto_pie_839x_l3_lookup,
+	.fib_lookup = otto_pie_83xx_l3_lookup,
 	.fib_replay = true,
 	.fib_guard = otto_l3pie_fib_guard,
 	.smac_per_route = true,
@@ -3837,7 +3838,9 @@ int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv)
 	disable_work(&ctrl->bridge_work);
 	INIT_DELAYED_WORK(&ctrl->l2_wait_work, otto_l3_l2_wait_work_do);
 	disable_delayed_work(&ctrl->l2_wait_work);
-	otto_l3pie_isolation_init(ctrl);
+	err = otto_l3pie_isolation_init(ctrl);
+	if (err)
+		return err;
 	INIT_WORK(&ctrl->fwd_report_work, otto_l3_fwd_report_work_do);
 	INIT_WORK(&ctrl->fwd_work, otto_l3_fwd_work_do);
 	disable_work(&ctrl->fwd_work);
